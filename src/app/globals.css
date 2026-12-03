@@ -1,0 +1,125 @@
+@import "tailwindcss";
+
+/* Fonts are provided by next/font in layout.tsx as --nf-* variables */
+@theme inline {
+  --font-display: var(--nf-cormorant), Georgia, serif;
+  --font-script: var(--nf-vibes), cursive;
+  --font-sans: var(--nf-jost), system-ui, sans-serif;
+  --font-arabic: var(--nf-amiri), serif;
+}
+
+@theme {
+  --color-plum-950: #10041a;
+  --color-plum-900: #1c0829;
+  --color-royal-800: #33104f;
+  --color-royal-600: #5b1f8a;
+  --color-royal-400: #9b5de5;
+  --color-crimson-800: #5e0b22;
+  --color-crimson-600: #9b1239;
+  --color-crimson-400: #e0446d;
+  --color-gold-200: #f7e7b4;
+  --color-gold-300: #f0d38a;
+  --color-gold-400: #e2bd63;
+  --color-gold-500: #d4af37;
+  --color-rosegold: #e8b4a0;
+  --color-ivory: #fdf6ec;
+}
+
+html {
+  scroll-behavior: smooth;
+  background: var(--color-plum-950);
+}
+
+body {
+  min-height: 100dvh;
+  color: var(--color-ivory);
+  font-family: var(--font-sans);
+  background:
+    radial-gradient(1200px 800px at 10% -10%, rgb(91 31 138 / 0.55), transparent 60%),
+    radial-gradient(1000px 700px at 110% 20%, rgb(155 18 57 / 0.45), transparent 60%),
+    radial-gradient(900px 900px at 50% 120%, rgb(94 11 34 / 0.55), transparent 60%),
+    linear-gradient(180deg, #1c0829 0%, #2a0b3d 35%, #3a0b2c 70%, #1a0514 100%);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+body.gate-locked {
+  overflow: hidden;
+}
+
+::selection {
+  background: rgb(212 175 55 / 0.35);
+  color: #fff;
+}
+
+/* ---------- Reusable utilities ---------- */
+
+@utility glass {
+  background: linear-gradient(135deg, rgb(255 255 255 / 0.1), rgb(255 255 255 / 0.03));
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid rgb(226 189 99 / 0.28);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 25px 60px -25px rgb(0 0 0 / 0.7),
+    0 0 45px -15px rgb(212 175 55 / 0.3);
+}
+
+@utility glow-border {
+  position: relative;
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(135deg, rgb(240 211 138 / 0.8), rgb(224 68 109 / 0.35), rgb(155 93 229 / 0.5), rgb(232 180 160 / 0.8));
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+}
+
+@utility text-gold {
+  background: linear-gradient(120deg, #f7e7b4 0%, #d4af37 35%, #e8b4a0 65%, #f0d38a 100%);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 7s linear infinite;
+}
+
+@utility eyebrow {
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  letter-spacing: 0.35em;
+  text-transform: uppercase;
+  color: var(--color-gold-300);
+}
+
+@keyframes shimmer {
+  to {
+    background-position: 200% center;
+  }
+}
+
+@keyframes eq {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+
+@keyframes scroll-cue {
+  0% { transform: translateY(0); opacity: 0; }
+  40% { opacity: 1; }
+  100% { transform: translateY(14px); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
