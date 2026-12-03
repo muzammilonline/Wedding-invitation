@@ -1,10 +1,14 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
 
 /**
  * Guestbook storage — first configured backend wins:
  *
+ * 0. Neon Postgres (recommended).
+ *    Env: DATABASE_URL  (auto-added by Vercel → Storage → Neon; POSTGRES_URL also accepted)
+ *    The `wishes` table is created automatically on first use.
  * 1. Upstash Redis (recommended on Vercel: Storage → Upstash for Redis → Connect).
  *    Env: KV_REST_API_URL + KV_REST_API_TOKEN   (auto-added by the Vercel integration)
  *     or  UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
@@ -31,7 +35,7 @@ export type WishPage = { wishes: Wish[]; total: number; hasMore: boolean };
 export class StorageNotConfiguredError extends Error {
   constructor() {
     super(
-      "Guestbook storage is not configured. Add KV_REST_API_URL + KV_REST_API_TOKEN (Upstash Redis) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Vercel → Settings → Environment Variables, then redeploy.",
+      "Guestbook storage is not configured. Add DATABASE_URL (Neon Postgres), KV_REST_API_URL + KV_REST_API_TOKEN (Upstash Redis) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Vercel → Settings → Environment Variables, then redeploy.",
     );
     this.name = "StorageNotConfiguredError";
   }
@@ -39,6 +43,45 @@ export class StorageNotConfiguredError extends Error {
 
 const requireApproval = () => process.env.WISHES_REQUIRE_APPROVAL === "true";
 const isDeployed = () => Boolean(process.env.VERCEL);
+
+/* ---------------- Neon Postgres ---------------- */
+
+let neonSql: NeonQueryFunction<false, false> | null = null;
+let schemaReady: Promise<void> | null = null;
+
+function pg(): NeonQueryFunction<false, false> | null {
+  const url = process.env.DATABASE_URL ?? process.env.POSTGRES_URL;
+  if (!url) return null;
+  neonSql ??= neon(url);
+  return neonSql;
+}
+
+/** Creates the table/index once per server instance (idempotent; compatible with supabase/schema.sql). */
+function ensureSchema(sql: NeonQueryFunction<false, false>): Promise<void> {
+  schemaReady ??= (async () => {
+    await sql`
+      create table if not exists wishes (
+        id uuid primary key default gen_random_uuid(),
+        name text not null check (char_length(name) between 1 and 60),
+        message text not null check (char_length(message) between 1 and 500),
+        approved boolean not null default true,
+        created_at timestamptz not null default now()
+      )`;
+    await sql`create index if not exists wishes_created_at_idx on wishes (created_at desc)`;
+  })().catch((err: unknown) => {
+    schemaReady = null; // retry on the next request
+    throw err;
+  });
+  return schemaReady;
+}
+
+type PgRow = { id: string; name: string; message: string; created_at: string | Date };
+const fromPgRow = (r: PgRow): Wish => ({
+  id: r.id,
+  name: r.name,
+  message: r.message,
+  createdAt: new Date(r.created_at).toISOString(),
+});
 
 /* ---------------- Upstash Redis (REST, no extra dependency) ---------------- */
 
@@ -102,6 +145,20 @@ async function writeLocal(list: StoredWish[]) {
 /* ---------------- Public API ---------------- */
 
 export async function listWishes(offset: number, limit: number): Promise<WishPage> {
+  const sql = pg();
+  if (sql) {
+    await ensureSchema(sql);
+    const [rows, counted] = await Promise.all([
+      sql`select id, name, message, created_at from wishes
+          where approved = true
+          order by created_at desc
+          limit ${limit} offset ${offset}`,
+      sql`select count(*)::int as total from wishes where approved = true`,
+    ]);
+    const total = Number((counted[0] as { total: number } | undefined)?.total ?? 0);
+    return { wishes: (rows as PgRow[]).map(fromPgRow), total, hasMore: offset + limit < total };
+  }
+
   if (redisConfig()) {
     const [items, total] = await Promise.all([
       redis<string[]>(["LRANGE", LIST_KEY, offset, offset + limit - 1]),
@@ -140,6 +197,16 @@ export async function listWishes(offset: number, limit: number): Promise<WishPag
 export async function addWish(name: string, message: string): Promise<{ wish: Wish; approved: boolean }> {
   const approved = !requireApproval();
   const wish: Wish = { id: crypto.randomUUID(), name, message, createdAt: new Date().toISOString() };
+
+  const sql = pg();
+  if (sql) {
+    await ensureSchema(sql);
+    const rows = (await sql`
+      insert into wishes (id, name, message, approved)
+      values (${wish.id}, ${name}, ${message}, ${approved})
+      returning id, name, message, created_at`) as PgRow[];
+    return { wish: fromPgRow(rows[0]), approved };
+  }
 
   if (redisConfig()) {
     // Newest first: LPUSH + LRANGE 0..n returns latest wishes first.
