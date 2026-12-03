@@ -34,8 +34,14 @@ export async function GET(req: Request) {
     return NextResponse.json(await listWishes(offset, PAGE_SIZE));
   } catch (err) {
     console.error("[wishes:GET]", err);
-    return NextResponse.json({ error: "Could not load wishes." }, { status: 500 });
+    return NextResponse.json({ error: "Could not load wishes.", detail: errorDetail(err) }, { status: 500 });
   }
+}
+
+/** Short, credential-free description of a server/DB error for the client. */
+function errorDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/postgres(?:ql)?:\/\/\S+/gi, "[database-url]").slice(0, 200);
 }
 
 export async function POST(req: Request) {
@@ -71,10 +77,13 @@ export async function POST(req: Request) {
     console.error("[wishes:POST]", err);
     if (err instanceof StorageNotConfiguredError) {
       return NextResponse.json(
-        { error: "The guestbook isn't connected to storage yet — please try again later." },
+        { error: "Guestbook storage is not configured: DATABASE_URL is missing on the server." },
         { status: 503 },
       );
     }
-    return NextResponse.json({ error: "Could not save your wish. Please try again." }, { status: 500 });
+    return NextResponse.json(
+      { error: `Could not save your wish (server error: ${errorDetail(err)}).`, detail: errorDetail(err) },
+      { status: 500 },
+    );
   }
 }

@@ -35,7 +35,7 @@ export type WishPage = { wishes: Wish[]; total: number; hasMore: boolean };
 export class StorageNotConfiguredError extends Error {
   constructor() {
     super(
-      "Guestbook storage is not configured. Add DATABASE_URL (Neon Postgres), KV_REST_API_URL + KV_REST_API_TOKEN (Upstash Redis) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Vercel → Settings → Environment Variables, then redeploy.",
+      "Guestbook storage is not configured: DATABASE_URL is not set on this deployment. Add DATABASE_URL (Neon Postgres), KV_REST_API_URL + KV_REST_API_TOKEN (Upstash Redis) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Vercel → Settings → Environment Variables, then redeploy.",
     );
     this.name = "StorageNotConfiguredError";
   }
@@ -49,8 +49,31 @@ const isDeployed = () => Boolean(process.env.VERCEL);
 let neonSql: NeonQueryFunction<false, false> | null = null;
 let schemaReady: Promise<void> | null = null;
 
+/**
+ * Resolves the Postgres connection string. Prefers DATABASE_URL, then POSTGRES_URL,
+ * then any prefixed variant the Vercel/Neon integration may create
+ * (e.g. STORAGE_DATABASE_URL, NEON_DATABASE_URL). Tolerates pasted quotes or a
+ * leading `psql '...'` wrapper copied from the Neon console.
+ */
+function databaseUrl(): string | null {
+  const env = process.env;
+  const candidates = [
+    env.DATABASE_URL,
+    env.POSTGRES_URL,
+    ...Object.keys(env)
+      .filter((k) => /(^|_)(DATABASE_URL|POSTGRES_URL)$/.test(k))
+      .sort()
+      .map((k) => env[k]),
+  ];
+  for (const raw of candidates) {
+    const match = raw?.match(/postgres(?:ql)?:\/\/[^\s'"]+/);
+    if (match) return match[0];
+  }
+  return null;
+}
+
 function pg(): NeonQueryFunction<false, false> | null {
-  const url = process.env.DATABASE_URL ?? process.env.POSTGRES_URL;
+  const url = databaseUrl();
   if (!url) return null;
   neonSql ??= neon(url);
   return neonSql;
