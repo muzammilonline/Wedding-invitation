@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { addWish, listWishes } from "@/lib/wishes-store";
+import { addWish, listWishes, StorageNotConfiguredError } from "@/lib/wishes-store";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -69,6 +69,12 @@ export async function POST(req: Request) {
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
     console.error("[wishes:POST]", err);
+    if (err instanceof StorageNotConfiguredError) {
+      return NextResponse.json(
+        { error: "The guestbook isn't connected to storage yet — please try again later." },
+        { status: 503 },
+      );
+    }
     return NextResponse.json({ error: "Could not save your wish. Please try again." }, { status: 500 });
   }
 }

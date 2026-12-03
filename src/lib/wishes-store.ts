@@ -3,10 +3,18 @@ import path from "path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 /**
- * Guestbook storage.
- * - If SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY are set → Supabase (persistent, free tier).
- * - Otherwise → data/wishes.json locally. On Vercel the filesystem is read-only,
- *   so it silently falls back to in-memory storage (resets on cold start / redeploy).
+ * Guestbook storage — first configured backend wins:
+ *
+ * 1. Upstash Redis (recommended on Vercel: Storage → Upstash for Redis → Connect).
+ *    Env: KV_REST_API_URL + KV_REST_API_TOKEN   (auto-added by the Vercel integration)
+ *     or  UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+ * 2. Supabase.
+ *    Env: SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY  (run supabase/schema.sql once)
+ * 3. Local dev only: data/wishes.json.
+ *
+ * On a deployed server (Vercel) with no backend configured, saving throws
+ * StorageNotConfiguredError instead of silently keeping wishes in memory,
+ * because serverless instances lose memory between requests and deploys.
  */
 
 export type Wish = {
@@ -20,51 +28,89 @@ type StoredWish = Wish & { approved: boolean };
 
 export type WishPage = { wishes: Wish[]; total: number; hasMore: boolean };
 
+export class StorageNotConfiguredError extends Error {
+  constructor() {
+    super(
+      "Guestbook storage is not configured. Add KV_REST_API_URL + KV_REST_API_TOKEN (Upstash Redis) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Vercel → Settings → Environment Variables, then redeploy.",
+    );
+    this.name = "StorageNotConfiguredError";
+  }
+}
+
 const requireApproval = () => process.env.WISHES_REQUIRE_APPROVAL === "true";
+const isDeployed = () => Boolean(process.env.VERCEL);
+
+/* ---------------- Upstash Redis (REST, no extra dependency) ---------------- */
+
+const LIST_KEY = "wishes:approved";
+const PENDING_KEY = "wishes:pending";
+
+function redisConfig() {
+  const url = process.env.KV_REST_API_URL ?? process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN ?? process.env.UPSTASH_REDIS_REST_TOKEN;
+  return url && token ? { url: url.replace(/\/$/, ""), token } : null;
+}
+
+async function redis<T>(command: (string | number)[]): Promise<T> {
+  const cfg = redisConfig()!;
+  const res = await fetch(cfg.url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(command),
+    cache: "no-store",
+  });
+  const data = (await res.json()) as { result?: T; error?: string };
+  if (!res.ok || data.error) throw new Error(`Redis ${command[0]} failed: ${data.error ?? res.status}`);
+  return data.result as T;
+}
 
 /* ---------------- Supabase ---------------- */
 
 let client: SupabaseClient | null = null;
 function supabase(): SupabaseClient | null {
-  const url = process.env.SUPABASE_URL;
+  const url = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!url || !key) return null;
-  client ??= createClient(url, key, { auth: { persistSession: false } });
+  client ??= createClient(url, key, {
+    auth: { persistSession: false },
+    global: { fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }) },
+  });
   return client;
 }
 
 type Row = { id: string; name: string; message: string; created_at: string };
 const fromRow = (r: Row): Wish => ({ id: r.id, name: r.name, message: r.message, createdAt: r.created_at });
 
-/* ---------------- JSON file / memory fallback ---------------- */
+/* ---------------- Local JSON file (dev only) ---------------- */
 
 const FILE = path.join(process.cwd(), "data", "wishes.json");
-let memory: StoredWish[] | null = null;
 
 async function readLocal(): Promise<StoredWish[]> {
-  if (memory) return memory;
   try {
     const parsed: unknown = JSON.parse(await fs.readFile(FILE, "utf8"));
-    memory = Array.isArray(parsed) ? (parsed as StoredWish[]) : [];
+    return Array.isArray(parsed) ? (parsed as StoredWish[]) : [];
   } catch {
-    memory = [];
+    return [];
   }
-  return memory;
 }
 
 async function writeLocal(list: StoredWish[]) {
-  memory = list;
-  try {
-    await fs.mkdir(path.dirname(FILE), { recursive: true });
-    await fs.writeFile(FILE, JSON.stringify(list, null, 2), "utf8");
-  } catch {
-    // Read-only filesystem (e.g. Vercel) — keep in memory only.
-  }
+  await fs.mkdir(path.dirname(FILE), { recursive: true });
+  await fs.writeFile(FILE, JSON.stringify(list, null, 2), "utf8");
 }
 
 /* ---------------- Public API ---------------- */
 
 export async function listWishes(offset: number, limit: number): Promise<WishPage> {
+  if (redisConfig()) {
+    const [items, total] = await Promise.all([
+      redis<string[]>(["LRANGE", LIST_KEY, offset, offset + limit - 1]),
+      redis<number>(["LLEN", LIST_KEY]),
+    ]);
+    const wishes = items.map((s) => JSON.parse(s) as Wish);
+    return { wishes, total, hasMore: offset + limit < total };
+  }
+
   const db = supabase();
   if (db) {
     const { data, count, error } = await db
@@ -78,6 +124,12 @@ export async function listWishes(offset: number, limit: number): Promise<WishPag
     return { wishes: (data as Row[]).map(fromRow), total, hasMore: offset + limit < total };
   }
 
+  if (isDeployed()) {
+    // Nothing persistent to read from — show an empty list rather than an error.
+    console.error(`[wishes] ${new StorageNotConfiguredError().message}`);
+    return { wishes: [], total: 0, hasMore: false };
+  }
+
   const all = (await readLocal())
     .filter((w) => w.approved)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -87,6 +139,14 @@ export async function listWishes(offset: number, limit: number): Promise<WishPag
 
 export async function addWish(name: string, message: string): Promise<{ wish: Wish; approved: boolean }> {
   const approved = !requireApproval();
+  const wish: Wish = { id: crypto.randomUUID(), name, message, createdAt: new Date().toISOString() };
+
+  if (redisConfig()) {
+    // Newest first: LPUSH + LRANGE 0..n returns latest wishes first.
+    await redis<number>(["LPUSH", approved ? LIST_KEY : PENDING_KEY, JSON.stringify(wish)]);
+    return { wish, approved };
+  }
+
   const db = supabase();
   if (db) {
     const { data, error } = await db
@@ -98,8 +158,9 @@ export async function addWish(name: string, message: string): Promise<{ wish: Wi
     return { wish: fromRow(data as Row), approved };
   }
 
-  const wish: StoredWish = { id: crypto.randomUUID(), name, message, createdAt: new Date().toISOString(), approved };
+  if (isDeployed()) throw new StorageNotConfiguredError();
+
   const list = await readLocal();
-  await writeLocal([wish, ...list]);
-  return { wish: { id: wish.id, name, message, createdAt: wish.createdAt }, approved };
+  await writeLocal([{ ...wish, approved }, ...list]);
+  return { wish, approved };
 }
